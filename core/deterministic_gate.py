@@ -1,6 +1,4 @@
-import ast
 import os
-import py_compile
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -8,7 +6,9 @@ from pathlib import Path
 from typing import Optional
 
 from core.config import VENV_PYTHON, ensure_inside_sandbox
+from core.language_runner import LanguageRunner
 from core.memory_manager import WorkspaceManager
+from core.tools import RESERVED_PROJECT_DIRS
 
 
 @dataclass
@@ -20,33 +20,44 @@ class GateResult:
 
 
 class DeterministicGate:
-    """Snapshots sandbox src/, runs deterministic .venv verification checks, and rolls back broken fixes."""
+    """Snapshots project code files, runs multi-language verification checks, and rolls back broken fixes."""
 
     def __init__(self, workspace_manager: Optional[WorkspaceManager] = None) -> None:
         self.wm = workspace_manager or WorkspaceManager()
 
     def _get_snapshot_dir(self, project_id: str) -> Path:
         proj_dir = self.wm.get_project_dir(project_id)
-        return ensure_inside_sandbox(proj_dir / ".snapshot_src")
+        return ensure_inside_sandbox(proj_dir / ".snapshot_project")
+
+    def _iter_code_dirs(self, proj_dir: Path) -> list[Path]:
+        dirs: list[Path] = []
+        for entry in sorted(proj_dir.iterdir()):
+            if entry.is_dir() and entry.name not in RESERVED_PROJECT_DIRS:
+                dirs.append(entry)
+        return dirs
 
     def create_snapshot(self, project_id: str) -> Path:
-        """Backup sandbox/workspaces/<project_id>/src/ before running a self-healing pass."""
-        src_dir = self.wm.get_src_dir(project_id)
+        """Backup project code directories (src/, tests/, utils/, etc.) before a self-healing pass."""
+        proj_dir = self.wm.get_project_dir(project_id)
         snap_dir = self._get_snapshot_dir(project_id)
         if snap_dir.exists():
             shutil.rmtree(snap_dir)
-        shutil.copytree(src_dir, snap_dir)
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        for code_dir in self._iter_code_dirs(proj_dir):
+            shutil.copytree(code_dir, snap_dir / code_dir.name)
         return snap_dir
 
     def restore_snapshot(self, project_id: str) -> bool:
-        """Restore src/ from .snapshot_src/ when a self-healing patch fails deterministic checks."""
-        src_dir = self.wm.get_src_dir(project_id)
+        """Restore project code directories from .snapshot_project/ when verification fails."""
+        proj_dir = self.wm.get_project_dir(project_id)
         snap_dir = self._get_snapshot_dir(project_id)
         if not snap_dir.exists():
             return False
-        if src_dir.exists():
-            shutil.rmtree(src_dir)
-        shutil.copytree(snap_dir, src_dir)
+        for code_dir in self._iter_code_dirs(proj_dir):
+            shutil.rmtree(code_dir)
+        for snap_sub in snap_dir.iterdir():
+            if snap_sub.is_dir():
+                shutil.copytree(snap_sub, proj_dir / snap_sub.name)
         shutil.rmtree(snap_dir)
         return True
 
@@ -55,80 +66,75 @@ class DeterministicGate:
         if snap_dir.exists():
             shutil.rmtree(snap_dir)
 
+    def _collect_verifiable_files(self, proj_dir: Path) -> list[Path]:
+        files: list[Path] = []
+        for code_dir in self._iter_code_dirs(proj_dir):
+            for path in sorted(code_dir.rglob("*")):
+                if path.is_file() and LanguageRunner.is_supported_code_file(path):
+                    if "__pycache__" not in path.parts:
+                        files.append(path)
+        return files
+
     def verify_and_gate(self, project_id: str, timeout_sec: int = 15) -> GateResult:
-        """Run 3 deterministic checks on all .py files in sandbox src/ using .venv Python."""
+        """Run multi-language syntax/compile + runtime execution + pytest checks."""
+        proj_dir = self.wm.get_project_dir(project_id)
         src_dir = self.wm.get_src_dir(project_id)
-        tests_dir = ensure_inside_sandbox(self.wm.get_project_dir(project_id) / "tests")
-        py_files = sorted(src_dir.glob("*.py"))
+        tests_dir = ensure_inside_sandbox(proj_dir / "tests")
+        code_files = self._collect_verifiable_files(proj_dir)
 
         details: list[str] = []
-        if not py_files:
+        if not code_files:
             rolled = self.restore_snapshot(project_id)
             return GateResult(
                 passed=False,
                 rolled_back=rolled,
-                summary="GATE FAILED: No Python files found in sandbox src/.",
-                details=["src/ directory is empty."],
+                summary="GATE FAILED: No supported source/test files found in project sandbox.",
+                details=["No .py, .java, .c, .cpp, .js, .ts, .go, or .rs files found."],
             )
 
-        env = os.environ.copy()
-        env["PYTHONPATH"] = str(src_dir)
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-
-        for py_file in py_files:
-            # Check 1: AST & py_compile Syntax Verification
-            try:
-                source = py_file.read_text(encoding="utf-8")
-                ast.parse(source, filename=py_file.name)
-                py_compile.compile(str(py_file), doraise=True)
-                details.append(f"[PASS] Syntax & AST check: {py_file.name}")
-            except Exception as syn_err:
+        for code_file in code_files:
+            rel = code_file.relative_to(proj_dir).as_posix()
+            # Check 1: Language-specific Syntax / Compilation Verification
+            compile_obs = LanguageRunner.validate_syntax_or_compile(code_file, proj_dir)
+            if compile_obs.status == "ERROR":
                 rolled = self.restore_snapshot(project_id)
-                details.append(f"[FAIL] Syntax check failed on {py_file.name}: {syn_err}")
+                details.append(f"[FAIL] Syntax/compile check failed on {rel}: {compile_obs.stderr}")
                 return GateResult(
                     passed=False,
                     rolled_back=rolled,
-                    summary=f"GATE FAILED (Syntax Error in {py_file.name}) -> Rolled back to snapshot.",
+                    summary=f"GATE FAILED (Syntax/Compile Error in {rel}) -> Rolled back to snapshot.",
                     details=details,
                 )
+            details.append(f"[PASS] Syntax/compile check ({rel}): {compile_obs.stdout}")
 
-            # Check 2: Subprocess Execution inside .venv & Sandbox
-            try:
-                proc = subprocess.run(
-                    [VENV_PYTHON, str(py_file)],
-                    cwd=str(src_dir),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
-                )
-                if proc.returncode != 0:
+            # Check 2: Runtime Execution (skip pytest-style test_*.py here; handled in Check 3)
+            is_pytest_file = code_file.parent == tests_dir and code_file.name.startswith("test_") and code_file.suffix == ".py"
+            if not is_pytest_file:
+                run_obs = LanguageRunner.execute_file(code_file, proj_dir, timeout_sec=timeout_sec)
+                if run_obs.status == "ERROR":
                     rolled = self.restore_snapshot(project_id)
-                    err_msg = (proc.stderr or proc.stdout).strip()
-                    details.append(f"[FAIL] Runtime execution failed on {py_file.name} (exit_code={proc.returncode}): {err_msg}")
+                    err_msg = (run_obs.stderr or run_obs.stdout).strip()
+                    details.append(
+                        f"[FAIL] Runtime execution failed on {rel} (exit_code={run_obs.exit_code}): {err_msg}"
+                    )
                     return GateResult(
                         passed=False,
                         rolled_back=rolled,
-                        summary=f"GATE FAILED (Runtime Error in {py_file.name}) -> Rolled back to snapshot.",
+                        summary=f"GATE FAILED (Runtime Error in {rel}) -> Rolled back to snapshot.",
                         details=details,
                     )
-                details.append(f"[PASS] Execution check ({py_file.name}, exit_code=0): {proc.stdout.strip()[:120]}")
-            except subprocess.TimeoutExpired:
-                rolled = self.restore_snapshot(project_id)
-                details.append(f"[FAIL] Execution timed out after {timeout_sec}s on {py_file.name}")
-                return GateResult(
-                    passed=False,
-                    rolled_back=rolled,
-                    summary=f"GATE FAILED (Timeout in {py_file.name}) -> Rolled back to snapshot.",
-                    details=details,
-                )
+                preview = (run_obs.stdout or "OK").splitlines()[0][:120]
+                details.append(f"[PASS] Execution check ({rel}, exit_code=0): {preview}")
 
         # Check 3: Optional pytest suite if tests/ contains test_*.py files
         test_files = list(tests_dir.glob("test_*.py"))
         if test_files:
+            env = os.environ.copy()
+            env["PYTHONPATH"] = str(src_dir)
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
             proc = subprocess.run(
                 [VENV_PYTHON, "-m", "pytest", str(tests_dir)],
-                cwd=str(self.wm.get_project_dir(project_id)),
+                cwd=str(proj_dir),
                 env=env,
                 capture_output=True,
                 text=True,
@@ -149,6 +155,6 @@ class DeterministicGate:
         return GateResult(
             passed=True,
             rolled_back=False,
-            summary="GATE PASSED: All syntax, AST, and .venv runtime checks succeeded.",
+            summary="GATE PASSED: All multi-language syntax/compile and runtime checks succeeded.",
             details=details,
         )

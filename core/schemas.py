@@ -7,6 +7,9 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+RuleScope = Literal["UNIVERSAL", "TASK_SPECIFIC"]
+
+
 class Observation(BaseModel):
     status: Literal["SUCCESS", "ERROR"]
     stdout: str = ""
@@ -60,3 +63,19 @@ class ReviewerFeedbackItem(BaseModel):
     reviewer_original_claim: str
     user_correction: str
     reviewer_self_healing_rule: str
+    scope: Optional[RuleScope] = None
+    rationale: Optional[str] = None
+
+
+class LearnedRule(BaseModel):
+    rule_id: str
+    scope: RuleScope
+    rule_text: str
+    rationale: str = ""
+    source_project_id: str
+    source_trace_id: str = ""
+    source_type: Literal["user_feedback", "user_edit", "review_history", "manual"] = "user_feedback"
+    confidence: float = Field(default=0.9, ge=0.0, le=1.0)
+    active: bool = True
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)

@@ -8,14 +8,18 @@ from core.tools import ToolRegistry
 
 
 class ToolArgumentsSchema(BaseModel):
-    """Explicit tool arguments schema so Ollama's JSON grammar compiler never drops fields."""
+    """Explicit tool arguments schema so structured JSON decoding never drops fields."""
     filepath: Optional[str] = Field(
         default=None,
-        description="Target Python filename inside sandbox src/ (e.g., 'solution.py'). Leave null to auto-generate.",
+        description=(
+            "Target relative filepath inside the project sandbox in the requested language "
+            "(e.g., 'Factorial.java', 'main.cpp', 'app.js', 'utils/helper.py', 'tests/TestMain.java'). "
+            "Leave null to auto-generate."
+        ),
     )
     code_content: Optional[str] = Field(
         default=None,
-        description="Complete valid Python source code when calling write_code_file.",
+        description="Complete valid source code in the user-requested language when calling write_code_file.",
     )
     search_block: Optional[str] = Field(
         default=None,
@@ -27,7 +31,10 @@ class ToolArgumentsSchema(BaseModel):
     )
     command_or_filepath: Optional[str] = Field(
         default=None,
-        description="Filename (e.g., 'solution.py') or 'pytest' when calling run_terminal_test.",
+        description=(
+            "Target filename/path (e.g., 'Factorial.java', 'main.cpp', 'app.js', 'solution.py') "
+            "or 'pytest' when calling run_terminal_test."
+        ),
     )
     start_line: Optional[int] = Field(default=1, description="Start line for read_code_file.")
     end_line: Optional[int] = Field(default=100, description="End line for read_code_file.")
@@ -44,6 +51,7 @@ class AgentStepResponse(BaseModel):
         "read_code_file",
         "inspect_ast_symbols",
         "run_terminal_test",
+        "list_project_files",
         "finish_task",
     ]
     tool_arguments: ToolArgumentsSchema = Field(default_factory=ToolArgumentsSchema)
@@ -53,22 +61,30 @@ class AgentStepResponse(BaseModel):
     )
 
 
-CODING_AGENT_SYSTEM_PROMPT = """You are an autonomous Software Engineering Coding Agent running inside a strict local Python virtual environment (.venv) and project sandbox.
+CODING_AGENT_SYSTEM_PROMPT = """You are an autonomous Multi-Language Software Engineering Coding Agent running inside an isolated project sandbox.
 You solve coding tasks step-by-step using a strict Thought-Action-Result (TAR) loop.
 
 {tools_prompt}
 
+{memory_rules_block}
+
 MANDATORY WORKFLOW RULES:
-1. Follow a logical state progression: PLAN -> WRITE -> EXECUTE -> VERIFY -> FINISH.
-2. When writing a new script, call `write_code_file` with complete, runnable Python code in `code_content` (include a `if __name__ == "__main__":` block with `print(...)` and `assert` statements so execution produces verifiable output).
-3. After calling `write_code_file` or `patch_code_file`, you MUST call `run_terminal_test` in the next step to execute the script and verify `exit_code == 0` before transitioning to `FINISH`.
-4. If `run_terminal_test` returns an `ERROR` or non-empty `stderr`, inspect and fix the bug using `write_code_file` or `patch_code_file`, then re-run `run_terminal_test`.
-5. Only set `workflow_state = "FINISH"` and `tool_selected = "finish_task"` AFTER `run_terminal_test` succeeds with `exit_code == 0`.
+1. STRICT LANGUAGE ADHERENCE: Always write code in the EXACT programming language requested by the user (Python, Java, C, C++, JavaScript, Go, Rust, etc.). NEVER substitute Python when another language is requested—this sandbox natively compiles and executes multiple languages (`javac`/`java`, `gcc`, `g++`, `node`, `python`, `go`, `rustc`).
+2. LANGUAGE-SPECIFIC CONVENTIONS:
+   - Java: Ensure the filename matches the `public class` name (e.g., `public class Factorial` -> `Factorial.java`) and include `public static void main(String[] args)` with verification output/checks.
+   - C/C++: Include `int main(void)` or `int main()` with `assert`/verification output.
+   - JavaScript: Write runnable Node.js code with `assert` / `console.log` checks.
+   - Python: Include `if __name__ == "__main__":` with `print(...)` and `assert` statements.
+3. ONGOING PROJECTS & NEW FILES: Preserve existing project files unless asked to modify them. You may create new files in nested paths (e.g., `utils/Helper.java`, `tests/test_app.py`) when requested.
+4. STATE PROGRESSION: Follow `PLAN -> WRITE -> EXECUTE -> VERIFY -> FINISH`. Use `workflow_state = "WRITE"` when calling `write_code_file` or `patch_code_file`.
+5. MANDATORY TEST VERIFICATION: After calling `write_code_file` or `patch_code_file`, you MUST call `run_terminal_test` in the next step to compile/execute the file and verify `exit_code == 0` before transitioning to `FINISH`.
+6. SELF-CORRECTION ON ERROR: If `run_terminal_test` or `write_code_file` returns an `ERROR`, inspect and fix the code using `write_code_file` or `patch_code_file`, then re-run `run_terminal_test`.
+7. COMPLETION: Only set `workflow_state = "FINISH"` and `tool_selected = "finish_task"` AFTER `run_terminal_test` succeeds with `exit_code == 0`.
 """
 
 
 class CodingAgent:
-    """Target Coding Agent that executes tasks inside the sandbox and logs TAR trace spans."""
+    """Target Coding Agent that executes multi-language tasks in the sandbox and logs TAR trace spans."""
 
     def __init__(
         self,
@@ -79,17 +95,39 @@ class CodingAgent:
         self.llm = llm_client or OllamaColabClient()
 
     def _get_existing_sandbox_context(self, project_id: str) -> str:
-        """Include existing files in sandbox src/ when running a self-healing correction pass."""
-        src_dir = self.wm.get_src_dir(project_id)
-        py_files = sorted(src_dir.glob("*.py"))
-        if not py_files:
-            return "Sandbox src/ directory is currently empty (no files created yet)."
+        """Include all existing project files across src/, tests/, and subdirs."""
+        proj_dir = self.wm.get_project_dir(project_id)
+        files = self.wm.list_project_files(project_id)
+        if not files:
+            return "Project sandbox is currently empty (no source or test files created yet)."
 
-        snippets: list[str] = ["EXISTING FILES IN SANDBOX src/:"]
-        for f in py_files:
-            content = f.read_text(encoding="utf-8")
-            snippets.append(f"--- {f.name} ---\n{content}\n-------------------")
+        snippets: list[str] = ["EXISTING FILES IN PROJECT WORKSPACE:"]
+        for f in files:
+            rel = f.relative_to(proj_dir).as_posix()
+            try:
+                content = f.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                content = "<binary file>"
+            if len(content) > 4000:
+                content = content[:4000] + "\n... [TRUNCATED]"
+            snippets.append(f"--- {rel} ---\n{content}\n-------------------")
         return "\n".join(snippets)
+
+    def _build_memory_rules_block(self, project_id: str) -> str:
+        universal, task_specific = self.wm.get_applicable_rules(project_id=project_id)
+        if not universal and not task_specific:
+            return "ACTIVE PERSISTENT RULES:\n- Follow user instructions strictly."
+
+        lines = ["ACTIVE PERSISTENT RULES (HIGH PRIORITY):"]
+        if universal:
+            lines.append("Universal Rules (apply to ALL tasks):")
+            for idx, r in enumerate(universal[-10:], start=1):
+                lines.append(f"  U{idx}. {r.rule_text}")
+        if task_specific:
+            lines.append(f"Task-Specific Rules (apply ONLY to project '{project_id}'):")
+            for idx, r in enumerate(task_specific[-10:], start=1):
+                lines.append(f"  T{idx}. {r.rule_text}")
+        return "\n".join(lines)
 
     def run_coding_task(
         self,
@@ -98,28 +136,31 @@ class CodingAgent:
         default_filename: Optional[str] = None,
         max_steps: int = 6,
     ) -> tuple[str, str, list[TraceSpan]]:
-        """Execute a coding task or Reviewer correction prompt and return (project_id, trace_id, spans)."""
+        """Execute a coding task, new-file task, or review revision and return (project_id, trace_id, spans)."""
         project_id = self.wm.create_or_load_project(user_prompt, project_id=project_id)
         trace_id = self.wm.start_new_trace(project_id)
         project_dir = self.wm.get_project_dir(project_id)
         tools = ToolRegistry(project_dir=project_dir, default_prompt=user_prompt)
 
-        system_prompt = CODING_AGENT_SYSTEM_PROMPT.format(tools_prompt=tools.get_tools_prompt())
-        sandbox_context = self._get_existing_sandbox_context(project_id)
+        system_prompt = CODING_AGENT_SYSTEM_PROMPT.format(
+            tools_prompt=tools.get_tools_prompt(),
+            memory_rules_block=self._build_memory_rules_block(project_id),
+        )
 
         history_lines: list[str] = []
         recorded_spans: list[TraceSpan] = []
 
         for step_idx in range(1, max_steps + 1):
+            sandbox_context = self._get_existing_sandbox_context(project_id)
             history_block = (
                 "\n".join(history_lines)
                 if history_lines
                 else "No steps executed yet. Start by writing or inspecting code."
             )
             file_hint = (
-                f"\nPreferred filename: {default_filename}"
+                f"\nPreferred target filepath: {default_filename}"
                 if default_filename
-                else "\nIf creating a new file, you may provide a clean `.py` filename or leave `filepath` null to auto-generate."
+                else "\nChoose a clean filename with the exact extension matching the requested language (e.g., Factorial.java, main.c, app.js, solution.py), or leave `filepath` null to auto-generate."
             )
 
             step_user_prompt = (
@@ -177,3 +218,30 @@ class CodingAgent:
                 break
 
         return project_id, trace_id, recorded_spans
+
+    def revise_with_user_review(
+        self,
+        project_id: str,
+        user_edit_instructions: str,
+        default_filename: Optional[str] = None,
+        max_steps: int = 6,
+    ) -> tuple[str, str, list[TraceSpan]]:
+        """Re-run CodingAgent with original task + current files + explicit user review edits at highest priority."""
+        meta = self.wm.get_project_metadata(project_id)
+        original_prompt = meta.get("initial_prompt", "").strip()
+        revision_prompt = (
+            "HIGHEST PRIORITY — USER REVIEW / EDIT INSTRUCTIONS:\n"
+            f"{user_edit_instructions.strip()}\n\n"
+            "ORIGINAL PROJECT TASK:\n"
+            f"{original_prompt or '(See existing project files)'}\n\n"
+            "REVISION REQUIREMENTS:\n"
+            "- Apply the user's review/edit instructions strictly (including switching programming language or creating/renaming files if requested).\n"
+            "- Keep unrelated existing project files intact unless the user requested replacing them.\n"
+            "- Compile and run tests via `run_terminal_test` on the revised file(s) before finishing."
+        )
+        return self.run_coding_task(
+            user_prompt=revision_prompt,
+            project_id=project_id,
+            default_filename=default_filename,
+            max_steps=max_steps,
+        )

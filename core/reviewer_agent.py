@@ -27,22 +27,22 @@ class LLMReviewAssessment(BaseModel):
     )
 
 
-REVIEWER_SYSTEM_PROMPT = """You are an expert AI Process Reward Model (PRM) and Software Engineering Trajectory Reviewer.
-Your job is to evaluate the full Thought-Action-Result (TAR) trajectory of a Coding Agent and the resulting Python code inside the sandbox.
+REVIEWER_SYSTEM_PROMPT = """You are an expert AI Process Reward Model (PRM) and Multi-Language Software Engineering Trajectory Reviewer.
+Your job is to evaluate the full Thought-Action-Result (TAR) trajectory of a Coding Agent and the resulting source code inside the project sandbox (any language: Python, Java, C, C++, JavaScript, Go, Rust, etc.).
 
 You evaluate three specific dimensions:
 1. TOOL_SELECTION_ERROR: Did the agent pick the wrong tool, pass invalid arguments, or repeat failing tool calls?
 2. WORKFLOW_EXECUTION_ERROR: Did the agent skip `run_terminal_test` after editing code, use the wrong `workflow_state` label, or finish prematurely?
-3. CODE_GENERATION_BUG: Does the final Python code contain logic bugs, unhandled edge cases, missing assertions, or runtime errors?
+3. CODE_GENERATION_BUG: Does the final code fail to match the user's explicitly requested programming language, or contain logic bugs, compilation issues, unhandled edge cases, missing assertions/tests, or runtime errors?
 
 {self_healing_rules_block}
 
-Respond strictly in the requested JSON schema. If the final code already passed `run_terminal_test` with `exit_code == 0` and has no critical bugs, give a high `overall_process_score` (>= 0.85) and only note minor workflow improvements if any exist.
+Respond strictly in the requested JSON schema. If the final code matches the requested language, already passed `run_terminal_test` with `exit_code == 0`, and has no critical bugs, give a high `overall_process_score` (>= 0.85) and only note minor workflow improvements if any exist.
 """
 
 
 class ReviewerAgent:
-    """Evaluates Coding Agent TAR trajectories and improves itself from user meta-feedback."""
+    """Evaluates Coding Agent TAR trajectories and improves itself via two-tier persistent memory."""
 
     def __init__(
         self,
@@ -55,17 +55,28 @@ class ReviewerAgent:
         self.confidence_threshold = confidence_threshold
 
     def _build_self_healing_rules_block(self, project_id: str) -> str:
-        lessons = self.wm.load_reviewer_lessons(project_id)
-        if not lessons:
+        universal, task_specific = self.wm.get_applicable_rules(project_id=project_id)
+        if not universal and not task_specific:
             return "CRITICAL SELF-CORRECTION RULES FROM USER FEEDBACK:\n- None recorded yet."
 
-        lines = ["CRITICAL SELF-CORRECTION RULES FROM USER FEEDBACK (NEVER VIOLATE THESE):"]
-        for idx, item in enumerate(lessons[-10:], start=1):
-            lines.append(f"{idx}. {item.reviewer_self_healing_rule} (User correction: {item.user_correction})")
+        lines = ["CRITICAL SELF-CORRECTION RULES FROM MEMORY (NEVER VIOLATE THESE):"]
+        if universal:
+            lines.append("Universal Rules (Apply to ALL projects):")
+            for idx, r in enumerate(universal[-10:], start=1):
+                lines.append(f"  U{idx}. {r.rule_text} [Rationale: {r.rationale}]")
+        if task_specific:
+            lines.append(f"Task-Specific Rules (Apply ONLY to project '{project_id}'):")
+            for idx, r in enumerate(task_specific[-10:], start=1):
+                lines.append(f"  T{idx}. {r.rule_text} [Rationale: {r.rationale}]")
         return "\n".join(lines)
 
     def _format_trace_for_llm(self, spans: list[TraceSpan], project_id: str) -> str:
-        parts: list[str] = [f"PROJECT ID: {project_id} | TRACE ID: {spans[0].trace_id}"]
+        meta = self.wm.get_project_metadata(project_id)
+        proj_dir = self.wm.get_project_dir(project_id)
+        parts: list[str] = [
+            f"PROJECT ID: {project_id} | TRACE ID: {spans[0].trace_id}",
+            f"ORIGINAL USER PROMPT: {meta.get('initial_prompt', '')}",
+        ]
         parts.append("\n=== FULL THOUGHT-ACTION-RESULT (TAR) TRAJECTORY ===")
         for s in spans:
             parts.append(
@@ -77,10 +88,17 @@ class ReviewerAgent:
                 f"  STDERR: {s.observation.stderr}"
             )
 
-        src_dir = self.wm.get_src_dir(project_id)
-        parts.append("\n=== CURRENT CODE FILES IN SANDBOX src/ ===")
-        for py_file in sorted(src_dir.glob("*.py")):
-            parts.append(f"--- {py_file.name} ---\n{py_file.read_text(encoding='utf-8')}\n-------------------")
+        parts.append("\n=== CURRENT FILES IN PROJECT SANDBOX ===")
+        code_files = self.wm.list_project_files(project_id)
+        if not code_files:
+            parts.append("(No source/test files found.)")
+        for code_file in code_files:
+            rel = code_file.relative_to(proj_dir).as_posix()
+            try:
+                content = code_file.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                content = "<binary file>"
+            parts.append(f"--- {rel} ---\n{content}\n-------------------")
 
         return "\n".join(parts)
 
